@@ -17,7 +17,6 @@ error_reporting(E_ALL);
 $baseUrl = 'https://3yus3s.movielinkbd.cx';
 $timeout = 20;
 
-// ---------- URL normalization ----------
 function toAbsoluteUrl(?string $url, string $baseUrl): ?string
 {
     if ($url === null) return null;
@@ -31,7 +30,6 @@ function toAbsoluteUrl(?string $url, string $baseUrl): ?string
     return rtrim($baseUrl, '/') . '/' . ltrim($url, '/');
 }
 
-// ---------- cURL fetch ----------
 function fetchHtml(string $url, int $timeout = 20): ?string
 {
     if (!function_exists('curl_init')) return null;
@@ -59,7 +57,6 @@ function fetchHtml(string $url, int $timeout = 20): ?string
     return $html;
 }
 
-// ---------- Inline player decode (Base64 + LCG XOR) ----------
 function decodeInlinePlayerData(string $html): ?array
 {
     $pattern = '/<script[^>]*id=["\']mlbdInlinePlayerData["\'][^>]*>(.*?)<\/script>/is';
@@ -94,7 +91,6 @@ function decodeInlinePlayerData(string $html): ?array
     return (json_last_error() === JSON_ERROR_NONE && is_array($data)) ? $data : null;
 }
 
-// ---------- Extract __PD2 JSON (brace-matching) ----------
 function extractPD2Data(string $html): ?array
 {
     if (!preg_match_all('/<script[^>]*>(.*?)<\/script>/is', $html, $scripts)) {
@@ -157,7 +153,7 @@ function detectVideoType(string $url): string
 {
     $u = strtolower($url);
     if (strpos($u, '.m3u8') !== false) return 'hls';
-    if (preg_match('/\.(mp4|mkv|webm)(\?|$)/', $u)) return 'direct';
+    if (preg_match('/\.(mp4|mkv|webm)(\?|$)/i', $u)) return 'direct';
     if (strpos($u, 'youtube.com') !== false || strpos($u, 'youtu.be') !== false) return 'youtube';
     return 'embed';
 }
@@ -169,28 +165,6 @@ function extractAllVideoSources(array $pd2, string $baseUrl): array
 {
     $allSources = [];
 
-    // Direct sources array
-    if (isset($pd2['sources']) && is_array($pd2['sources'])) {
-        $allSources = array_merge($allSources, parseSourceArray($pd2['sources'], $baseUrl));
-    }
-
-    // Episodes array
-    if (isset($pd2['episodes']) && is_array($pd2['episodes'])) {
-        foreach ($pd2['episodes'] as $ep) {
-            if (!is_array($ep)) continue;
-            $rawSources = $ep['sources'] ?? $ep['servers'] ?? $ep['links'] ?? $ep['streams'] ?? [];
-            if (is_array($rawSources)) {
-                $allSources = array_merge($allSources, parseSourceArray($rawSources, $baseUrl));
-            }
-            // Some episodes store URL directly
-            if (isset($ep['url'])) {
-                $u = toAbsoluteUrl($ep['url'], $baseUrl);
-                if ($u) $allSources[] = ['label' => 'Stream', 'url' => $u, 'type' => detectVideoType($u)];
-            }
-        }
-    }
-
-    // Recursive search anywhere in the object for m3u8/mp4 URLs
     array_walk_recursive($pd2, function($value, $key) use (&$allSources, $baseUrl) {
         if (is_string($value)) {
             $u = toAbsoluteUrl($value, $baseUrl);
@@ -212,42 +186,10 @@ function extractAllVideoSources(array $pd2, string $baseUrl): array
     return $unique;
 }
 
-function parseSourceArray(array $sources, string $baseUrl): array
-{
-    $result = [];
-    foreach ($sources as $sIdx => $src) {
-        if (is_string($src)) {
-            $url = toAbsoluteUrl($src, $baseUrl);
-            if ($url) $result[] = ['label' => 'Source ' . ($sIdx + 1), 'url' => $url, 'type' => detectVideoType($url)];
-        } elseif (is_array($src)) {
-            $url = $src['url'] ?? $src['file'] ?? $src['link'] ?? $src['src'] ?? $src['stream_url'] ?? '';
-            $url = toAbsoluteUrl($url, $baseUrl);
-            if ($url) {
-                $result[] = [
-                    'label' => $src['quality'] ?? $src['label'] ?? $src['name'] ?? ('Source ' . ($sIdx + 1)),
-                    'url'   => $url,
-                    'type'  => detectVideoType($url),
-                ];
-            }
-            $dl = $src['download_url'] ?? $src['download'] ?? '';
-            $dl = toAbsoluteUrl($dl, $baseUrl);
-            if ($dl && $dl !== $url) {
-                $result[] = [
-                    'label' => ($src['quality'] ?? $src['label'] ?? 'Download') . ' (Download)',
-                    'url'   => $dl,
-                    'type'  => detectVideoType($dl),
-                ];
-            }
-        }
-    }
-    return $result;
-}
-
 function normalizeEpisodes(?array $pd2, ?array $inline, string $baseUrl): array
 {
     $episodes = [];
 
-    // Try PD2 first
     if ($pd2 !== null) {
         $rawEpisodes = $pd2['episodes'] ?? $pd2['ep'] ?? $pd2['items'] ?? null;
 
@@ -258,25 +200,23 @@ function normalizeEpisodes(?array $pd2, ?array $inline, string $baseUrl): array
             foreach ($rawEpisodes as $i => $ep) {
                 if (!is_array($ep)) continue;
                 $epTitle = $ep['label'] ?? $ep['title'] ?? $ep['name'] ?? ('Episode ' . ($i + 1));
-                $sources = parseSourceArray($ep['sources'] ?? $ep['servers'] ?? $ep['links'] ?? $ep['streams'] ?? [], $baseUrl);
-                if (empty($sources) && isset($ep['url'])) {
-                    $u = toAbsoluteUrl($ep['url'], $baseUrl);
-                    if ($u) $sources[] = ['label' => 'Stream', 'url' => $u, 'type' => detectVideoType($u)];
+                $sources = extractAllVideoSources($ep, $baseUrl);
+                if (empty($sources) && isset($ep['sources']) && is_array($ep['sources'])) {
+                    foreach ($ep['sources'] as $sIdx => $src) {
+                        if (is_array($src)) {
+                            $url = toAbsoluteUrl($src['url'] ?? $src['file'] ?? '', $baseUrl);
+                            if ($url) {
+                                $sources[] = ['label' => $src['quality'] ?? $src['label'] ?? ('Source ' . ($sIdx + 1)), 'url' => $url, 'type' => detectVideoType($url)];
+                            }
+                        }
+                    }
                 }
                 $episodes[] = ['title' => trim((string)$epTitle), 'sources' => $sources];
             }
         }
     }
 
-    // Fallback: if episodes empty but sources exist directly in PD2
-    if (empty($episodes) && $pd2 !== null && isset($pd2['sources']) && is_array($pd2['sources'])) {
-        $sources = parseSourceArray($pd2['sources'], $baseUrl);
-        if (!empty($sources)) {
-            $episodes[] = ['title' => $pd2['title'] ?? 'Full Movie', 'sources' => $sources];
-        }
-    }
-
-    // Final fallback: recursive extraction from PD2
+    // Fallback: recursive extraction from PD2
     if (empty($episodes) && $pd2 !== null) {
         $allSources = extractAllVideoSources($pd2, $baseUrl);
         if (!empty($allSources)) {
@@ -291,12 +231,12 @@ function normalizeEpisodes(?array $pd2, ?array $inline, string $baseUrl): array
             foreach ($rawEpisodes as $i => $ep) {
                 if (!is_array($ep)) continue;
                 $epTitle = $ep['label'] ?? $ep['title'] ?? $ep['name'] ?? ('Episode ' . ($i + 1));
-                $sources = parseSourceArray($ep['sources'] ?? $ep['servers'] ?? $ep['links'] ?? [], $baseUrl);
+                $sources = extractAllVideoSources($ep, $baseUrl);
                 $episodes[] = ['title' => trim((string)$epTitle), 'sources' => $sources];
             }
         }
         if (empty($episodes) && isset($inline['sources']) && is_array($inline['sources'])) {
-            $sources = parseSourceArray($inline['sources'], $baseUrl);
+            $sources = extractAllVideoSources($inline, $baseUrl);
             if (!empty($sources)) {
                 $episodes[] = ['title' => $inline['title'] ?? 'Full Movie', 'sources' => $sources];
             }
