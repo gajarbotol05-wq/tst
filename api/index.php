@@ -17,6 +17,7 @@ error_reporting(E_ALL);
 $baseUrl = 'https://3yus3s.movielinkbd.cx';
 $timeout = 20;
 
+// ---------- URL normalization ----------
 function toAbsoluteUrl(?string $url, string $baseUrl): ?string
 {
     if ($url === null) return null;
@@ -30,6 +31,7 @@ function toAbsoluteUrl(?string $url, string $baseUrl): ?string
     return rtrim($baseUrl, '/') . '/' . ltrim($url, '/');
 }
 
+// ---------- cURL fetch ----------
 function fetchHtml(string $url, int $timeout = 20): ?string
 {
     if (!function_exists('curl_init')) return null;
@@ -57,6 +59,7 @@ function fetchHtml(string $url, int $timeout = 20): ?string
     return $html;
 }
 
+// ---------- Inline player decode (Base64 + LCG XOR) ----------
 function decodeInlinePlayerData(string $html): ?array
 {
     $pattern = '/<script[^>]*id=["\']mlbdInlinePlayerData["\'][^>]*>(.*?)<\/script>/is';
@@ -91,25 +94,19 @@ function decodeInlinePlayerData(string $html): ?array
     return (json_last_error() === JSON_ERROR_NONE && is_array($data)) ? $data : null;
 }
 
-// ============================================================
-// নতুন: __PD2 JSON অবজেক্ট শক্তভাবে বের করা (ব্র্যাকেট ম্যাচিং)
-// ============================================================
+// ---------- Extract __PD2 JSON (brace-matching) ----------
 function extractPD2Data(string $html): ?array
 {
-    // সমস্ত script ট্যাগ চেক করা
     if (!preg_match_all('/<script[^>]*>(.*?)<\/script>/is', $html, $scripts)) {
         return null;
     }
-
     foreach ($scripts[1] as $scriptContent) {
-        // window.__PD2 বা __PD2 খোঁজা
         if (!preg_match('/(?:window\.)?__PD2\s*=\s*/', $scriptContent, $m)) {
             continue;
         }
         $startPos = strpos($scriptContent, $m[0]) + strlen($m[0]);
-        $jsonStr = extractJsonObject($scriptContent, $startPos);
+        $jsonStr  = extractJsonObject($scriptContent, $startPos);
         if ($jsonStr === null) continue;
-
         $data = json_decode($jsonStr, true);
         if (json_last_error() === JSON_ERROR_NONE && is_array($data)) {
             return $data;
@@ -122,32 +119,23 @@ function extractJsonObject(string $str, int $startPos): ?string
 {
     $len = strlen($str);
     if ($startPos >= $len) return null;
-
     $startChar = $str[$startPos];
     if ($startChar !== '{' && $startChar !== '[') return null;
-
     $openChar  = $startChar;
     $closeChar = ($startChar === '{') ? '}' : ']';
-
-    $depth = 0;
-    $inString = false;
-    $escape = false;
+    $depth = 0; $inString = false; $escape = false;
 
     for ($i = $startPos; $i < $len; $i++) {
         $ch = $str[$i];
-
         if ($inString) {
-            if ($escape) { $escape = false; }
-            elseif ($ch === '\\') { $escape = true; }
-            elseif ($ch === '"') { $inString = false; }
+            if ($escape) $escape = false;
+            elseif ($ch === '\\') $escape = true;
+            elseif ($ch === '"') $inString = false;
             continue;
         }
-
         if ($ch === '"') { $inString = true; continue; }
-
-        if ($ch === $openChar) {
-            $depth++;
-        } elseif ($ch === $closeChar) {
+        if ($ch === $openChar) $depth++;
+        elseif ($ch === $closeChar) {
             $depth--;
             if ($depth === 0) {
                 return substr($str, $startPos, $i - $startPos + 1);
@@ -175,78 +163,143 @@ function detectVideoType(string $url): string
 }
 
 // ============================================================
-// আপডেট: __PD2 থেকে sources এবং episodes নরমালাইজেশন
+// KEY FIX: Recursively extract all video URLs from __PD2
 // ============================================================
+function extractAllVideoSources(array $pd2, string $baseUrl): array
+{
+    $allSources = [];
+
+    // Direct sources array
+    if (isset($pd2['sources']) && is_array($pd2['sources'])) {
+        $allSources = array_merge($allSources, parseSourceArray($pd2['sources'], $baseUrl));
+    }
+
+    // Episodes array
+    if (isset($pd2['episodes']) && is_array($pd2['episodes'])) {
+        foreach ($pd2['episodes'] as $ep) {
+            if (!is_array($ep)) continue;
+            $rawSources = $ep['sources'] ?? $ep['servers'] ?? $ep['links'] ?? $ep['streams'] ?? [];
+            if (is_array($rawSources)) {
+                $allSources = array_merge($allSources, parseSourceArray($rawSources, $baseUrl));
+            }
+            // Some episodes store URL directly
+            if (isset($ep['url'])) {
+                $u = toAbsoluteUrl($ep['url'], $baseUrl);
+                if ($u) $allSources[] = ['label' => 'Stream', 'url' => $u, 'type' => detectVideoType($u)];
+            }
+        }
+    }
+
+    // Recursive search anywhere in the object for m3u8/mp4 URLs
+    array_walk_recursive($pd2, function($value, $key) use (&$allSources, $baseUrl) {
+        if (is_string($value)) {
+            $u = toAbsoluteUrl($value, $baseUrl);
+            if ($u && (stripos($u, '.m3u8') !== false || preg_match('/\.(mp4|mkv|webm)(\?|$)/i', $u))) {
+                $allSources[] = ['label' => ucfirst($key), 'url' => $u, 'type' => detectVideoType($u)];
+            }
+        }
+    });
+
+    // Deduplicate by URL
+    $seen = [];
+    $unique = [];
+    foreach ($allSources as $s) {
+        if (!isset($seen[$s['url']])) {
+            $seen[$s['url']] = true;
+            $unique[] = $s;
+        }
+    }
+    return $unique;
+}
+
+function parseSourceArray(array $sources, string $baseUrl): array
+{
+    $result = [];
+    foreach ($sources as $sIdx => $src) {
+        if (is_string($src)) {
+            $url = toAbsoluteUrl($src, $baseUrl);
+            if ($url) $result[] = ['label' => 'Source ' . ($sIdx + 1), 'url' => $url, 'type' => detectVideoType($url)];
+        } elseif (is_array($src)) {
+            $url = $src['url'] ?? $src['file'] ?? $src['link'] ?? $src['src'] ?? $src['stream_url'] ?? '';
+            $url = toAbsoluteUrl($url, $baseUrl);
+            if ($url) {
+                $result[] = [
+                    'label' => $src['quality'] ?? $src['label'] ?? $src['name'] ?? ('Source ' . ($sIdx + 1)),
+                    'url'   => $url,
+                    'type'  => detectVideoType($url),
+                ];
+            }
+            $dl = $src['download_url'] ?? $src['download'] ?? '';
+            $dl = toAbsoluteUrl($dl, $baseUrl);
+            if ($dl && $dl !== $url) {
+                $result[] = [
+                    'label' => ($src['quality'] ?? $src['label'] ?? 'Download') . ' (Download)',
+                    'url'   => $dl,
+                    'type'  => detectVideoType($dl),
+                ];
+            }
+        }
+    }
+    return $result;
+}
+
 function normalizeEpisodes(?array $pd2, ?array $inline, string $baseUrl): array
 {
     $episodes = [];
 
-    // প্রথমে __PD2 থেকে episodes খোঁজা (এখানেই আসল sources থাকে)
-    $rawEpisodes = null;
-
+    // Try PD2 first
     if ($pd2 !== null) {
         $rawEpisodes = $pd2['episodes'] ?? $pd2['ep'] ?? $pd2['items'] ?? null;
-        // যদি সরাসরি sources থাকে (সিঙ্গেল মুভি)
-        if (empty($rawEpisodes) && isset($pd2['sources']) && is_array($pd2['sources'])) {
-            $rawEpisodes = [['title' => $pd2['title'] ?? 'Full Movie', 'sources' => $pd2['sources']]];
-        }
-    }
 
-    // __PD2-তে না পেলে inline থেকে চেষ্টা
-    if (empty($rawEpisodes) && $inline !== null) {
-        $rawEpisodes = $inline['episodes'] ?? $inline['ep'] ?? $inline['items'] ?? null;
-        if (empty($rawEpisodes) && isset($inline['sources']) && is_array($inline['sources'])) {
-            $rawEpisodes = [['title' => $inline['title'] ?? 'Full Movie', 'sources' => $inline['sources']]];
-        }
-    }
-
-    if (is_array($rawEpisodes) && count($rawEpisodes) > 0) {
-        if (array_keys($rawEpisodes) !== range(0, count($rawEpisodes) - 1)) {
-            $rawEpisodes = array_values($rawEpisodes);
-        }
-
-        foreach ($rawEpisodes as $i => $ep) {
-            if (!is_array($ep)) continue;
-
-            $epTitle = $ep['label'] ?? $ep['title'] ?? $ep['name'] ?? ('এপিসোড ' . ($i + 1));
-            $sources = [];
-
-            $rawSources = $ep['sources'] ?? $ep['servers'] ?? $ep['links'] ?? $ep['streams'] ?? [];
-
-            if (is_array($rawSources)) {
-                foreach ($rawSources as $sIdx => $src) {
-                    if (is_string($src)) {
-                        $url = toAbsoluteUrl($src, $baseUrl);
-                        if ($url) {
-                            $sources[] = ['label' => 'Source ' . ($sIdx + 1), 'url' => $url, 'type' => detectVideoType($url)];
-                        }
-                    } elseif (is_array($src)) {
-                        $url = $src['url'] ?? $src['file'] ?? $src['link'] ?? $src['src'] ?? $src['stream_url'] ?? '';
-                        $url = toAbsoluteUrl($url, $baseUrl);
-                        if ($url) {
-                            $sources[] = [
-                                'label' => $src['quality'] ?? $src['label'] ?? $src['name'] ?? ('Source ' . ($sIdx + 1)),
-                                'url'   => $url,
-                                'type'  => detectVideoType($url),
-                            ];
-                        }
-                        $dl = $src['download_url'] ?? $src['download'] ?? '';
-                        $dl = toAbsoluteUrl($dl, $baseUrl);
-                        if ($dl && $dl !== $url) {
-                            $sources[] = [
-                                'label' => ($src['quality'] ?? $src['label'] ?? 'Download') . ' (Download)',
-                                'url'   => $dl,
-                                'type'  => detectVideoType($dl),
-                            ];
-                        }
-                    }
-                }
+        if (is_array($rawEpisodes) && count($rawEpisodes) > 0) {
+            if (array_keys($rawEpisodes) !== range(0, count($rawEpisodes) - 1)) {
+                $rawEpisodes = array_values($rawEpisodes);
             }
+            foreach ($rawEpisodes as $i => $ep) {
+                if (!is_array($ep)) continue;
+                $epTitle = $ep['label'] ?? $ep['title'] ?? $ep['name'] ?? ('Episode ' . ($i + 1));
+                $sources = parseSourceArray($ep['sources'] ?? $ep['servers'] ?? $ep['links'] ?? $ep['streams'] ?? [], $baseUrl);
+                if (empty($sources) && isset($ep['url'])) {
+                    $u = toAbsoluteUrl($ep['url'], $baseUrl);
+                    if ($u) $sources[] = ['label' => 'Stream', 'url' => $u, 'type' => detectVideoType($u)];
+                }
+                $episodes[] = ['title' => trim((string)$epTitle), 'sources' => $sources];
+            }
+        }
+    }
 
-            $episodes[] = [
-                'title'   => trim((string)$epTitle),
-                'sources' => $sources,
-            ];
+    // Fallback: if episodes empty but sources exist directly in PD2
+    if (empty($episodes) && $pd2 !== null && isset($pd2['sources']) && is_array($pd2['sources'])) {
+        $sources = parseSourceArray($pd2['sources'], $baseUrl);
+        if (!empty($sources)) {
+            $episodes[] = ['title' => $pd2['title'] ?? 'Full Movie', 'sources' => $sources];
+        }
+    }
+
+    // Final fallback: recursive extraction from PD2
+    if (empty($episodes) && $pd2 !== null) {
+        $allSources = extractAllVideoSources($pd2, $baseUrl);
+        if (!empty($allSources)) {
+            $episodes[] = ['title' => 'Full Movie', 'sources' => $allSources];
+        }
+    }
+
+    // Fallback to inline data
+    if (empty($episodes) && $inline !== null) {
+        $rawEpisodes = $inline['episodes'] ?? $inline['ep'] ?? $inline['items'] ?? null;
+        if (is_array($rawEpisodes) && count($rawEpisodes) > 0) {
+            foreach ($rawEpisodes as $i => $ep) {
+                if (!is_array($ep)) continue;
+                $epTitle = $ep['label'] ?? $ep['title'] ?? $ep['name'] ?? ('Episode ' . ($i + 1));
+                $sources = parseSourceArray($ep['sources'] ?? $ep['servers'] ?? $ep['links'] ?? [], $baseUrl);
+                $episodes[] = ['title' => trim((string)$epTitle), 'sources' => $sources];
+            }
+        }
+        if (empty($episodes) && isset($inline['sources']) && is_array($inline['sources'])) {
+            $sources = parseSourceArray($inline['sources'], $baseUrl);
+            if (!empty($sources)) {
+                $episodes[] = ['title' => $inline['title'] ?? 'Full Movie', 'sources' => $sources];
+            }
         }
     }
 
@@ -349,7 +402,7 @@ function extractMovieCards(string $html, string $baseUrl): array
             elseif (stripos($href, '/drama/') !== false) $cat = 'drama';
 
             $cards[] = [
-                'title'    => $title !== '' ? $title : 'শিরোনাম নেই',
+                'title'    => $title !== '' ? $title : 'Unknown',
                 'poster'   => $poster,
                 'link'     => $fullLink,
                 'path'     => parse_url($fullLink, PHP_URL_PATH) ?: $href,
@@ -361,7 +414,7 @@ function extractMovieCards(string $html, string $baseUrl): array
 }
 
 // ============================================================
-// মূল কার্যক্রম
+// MAIN
 // ============================================================
 try {
     if (isset($_GET['proxy'])) {
@@ -379,7 +432,7 @@ try {
         $targetUrl = toAbsoluteUrl($requestedPath, $baseUrl);
         $host = parse_url($targetUrl, PHP_URL_HOST);
         if (!$host || stripos($host, 'movielinkbd') === false) {
-            throw new Exception('অনুমোদিত ডোমেইন নয়');
+            throw new Exception('Unauthorized domain');
         }
     } else {
         $targetUrl = rtrim($baseUrl, '/') . '/';
@@ -389,21 +442,20 @@ try {
     if ($html === null) {
         if (ob_get_level() > 0) ob_end_clean();
         http_response_code(502);
-        echo json_encode(['success' => false, 'error' => 'টার্গেট সাইট থেকে ডেটা আনা যায়নি।'], JSON_UNESCAPED_UNICODE);
+        echo json_encode(['success' => false, 'error' => 'Failed to fetch target site.'], JSON_UNESCAPED_UNICODE);
         exit;
     }
 
-    // ---- ১. ডিটেইল পেজ থেকে mlbdInlinePlayerData ডিকোড (মেটাডেটার জন্য) ----
+    // Step 1: decode inline player data
     $inlineData = decodeInlinePlayerData($html);
 
-    // ---- ২. সবসময় iframe#mlbdHdFrame ফলো করা (আসল ভিডিও সোর্সের জন্য) ----
+    // Step 2: always follow iframe#mlbdHdFrame
     $pd2Data = null;
     $hdFrameUrl = extractHdFrameUrl($html, $baseUrl);
     if ($hdFrameUrl) {
         $frameHtml = fetchHtml($hdFrameUrl, $timeout);
         if ($frameHtml !== null) {
             $pd2Data = extractPD2Data($frameHtml);
-            // ফ্রেমের ভেতরেও mlbdInlinePlayerData থাকতে পারে
             if ($pd2Data === null) {
                 $pd2Data = decodeInlinePlayerData($frameHtml);
             }
@@ -412,10 +464,9 @@ try {
 
     if ($isDetail) {
         $meta = extractDetailMeta($html, $inlineData, $baseUrl);
-
-        // __PD2 থেকে episodes নেওয়া (সেখানে sources থাকে), না পেলে inline থেকে
         $episodes = normalizeEpisodes($pd2Data, $inlineData, $baseUrl);
 
+        // Build proxy URLs
         $proxyBase = (isset($_SERVER['HTTPS']) ? 'https://' : 'http://') . $_SERVER['HTTP_HOST'] . $_SERVER['PHP_SELF'];
         foreach ($episodes as &$ep) {
             foreach ($ep['sources'] as &$src) {
@@ -437,7 +488,7 @@ try {
             'mode'        => 'detail',
             'source_url'  => $targetUrl,
             'scraped_at'  => date('c'),
-            'title'       => $meta['title'] ?: 'শিরোনাম নেই',
+            'title'       => $meta['title'] ?: 'Unknown',
             'poster'      => $meta['poster'],
             'banner'      => $meta['banner'] ?: $meta['poster'],
             'description' => $meta['description'],
