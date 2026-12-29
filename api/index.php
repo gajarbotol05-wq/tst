@@ -1,14 +1,17 @@
 <?php
 /**
  * MovieLinkBD Scraper - index.php
- * 
- * এই স্ক্রিপ্টটি https://3yus3s.movielinkbd.cx/ থেকে সব ডেটা (ব্যানার, পোস্টার, ভিডিও লিঙ্ক)
+ *
+ * এই স্ক্রিপ্টটি https://3yus3s.movielinkbd.cx/ থেকে ডেটা (ব্যানার, পোস্টার, ভিডিও লিঙ্ক)
  * স্ক্র্যাপ করে JSON ফরম্যাটে আউটপুট দেয়।
- * 
- * পদ্ধতি:
- * ১. cURL দিয়ে পেজের HTML ফেচ করা এবং mlbdInlinePlayerData স্ক্রিপ্ট ট্যাগ পার্স করা।
- * ২. যদি প্রয়োজন হয়, Playwright PHP দিয়ে হেডলেস ব্রাউজার চালিয়ে m3u8 লিঙ্ক ইন্টারসেপ্ট করা।
  */
+
+// ============================================================
+// এরর দেখানোর সেটিং (ডিবাগিংয়ের জন্য)
+// ============================================================
+ini_set('display_errors', 1);
+ini_set('display_startup_errors', 1);
+error_reporting(E_ALL);
 
 // ============================================================
 // কনফিগারেশন
@@ -51,7 +54,6 @@ function fetchHtml(string $url, int $timeout = 30): ?string
 // ============================================================
 function extractInlinePlayerData(string $html): ?array
 {
-    // স্ক্রিপ্ট ট্যাগ খোঁজা: <script id="mlbdInlinePlayerData" type="application/json">...</script>
     $pattern = '/<script[^>]*id=["\']mlbdInlinePlayerData["\'][^>]*>(.*?)<\/script>/is';
     if (preg_match($pattern, $html, $matches)) {
         $jsonString = trim($matches[1]);
@@ -65,15 +67,15 @@ function extractInlinePlayerData(string $html): ?array
 
 // ============================================================
 // সহায়ক ফাংশন: Playwright দিয়ে m3u8 ভিডিও লিঙ্ক সংগ্রহ করা
+// (Vercel-এ vendor/autoload.php না থাকলে নিজে থেকেই বাদ পড়বে)
 // ============================================================
 function captureVideoLinksWithPlaywright(string $url): array
 {
     $videoLinks = [];
 
-    // Playwright PHP লোড করা (Composer autoload)
-    $autoload = __DIR__ . '/vendor/autoload.php';
+    $autoload = __DIR__ . '/../vendor/autoload.php';
     if (!file_exists($autoload)) {
-        return $videoLinks; // Playwright ইনস্টল না থাকলে খালি অ্যারে
+        return $videoLinks;
     }
     require_once $autoload;
 
@@ -81,24 +83,18 @@ function captureVideoLinksWithPlaywright(string $url): array
         $context = \Playwright\Playwright::chromium(['headless' => true]);
         $page = $context->newPage();
 
-        // m3u8 রিকোয়েস্ট ইন্টারসেপ্ট করা
         $page->route('**/*.m3u8', function (\Playwright\Network\RouteInterface $route) use (&$videoLinks): void {
             $requestUrl = $route->request()->url();
             if (strpos($requestUrl, '.m3u8') !== false) {
                 $videoLinks[] = $requestUrl;
             }
-            $route->abort(); // রিকোয়েস্ট ব্লক করা (ভিডিও ডাউনলোড না করে শুধু URL সংগ্রহ)
+            $route->abort();
         });
 
-        // মূল পেজে যাওয়া
         $page->goto($url, ['waitUntil' => 'networkidle', 'timeout' => 30000]);
-
-        // কিছুক্ষণ অপেক্ষা করা যাতে ভিডিও প্লেয়ার লোড হয়
-        usleep(3_000_000); // ৩ সেকেন্ড
-
+        usleep(3_000_000);
         $context->close();
     } catch (\Throwable $e) {
-        // Playwright ত্রুটি উপেক্ষা করা (যেমন ব্রাউজার না থাকলে)
         error_log('Playwright error: ' . $e->getMessage());
     }
 
@@ -115,12 +111,11 @@ function extractMovieCards(string $html): array
     @$dom->loadHTML($html);
     $xpath = new DOMXPath($dom);
 
-    // MovieLinkBD-এর কার্ড স্ট্রাকচার: .movie-card ক্লাস
     $nodes = $xpath->query("//div[contains(@class, 'movie-card')]");
     foreach ($nodes as $node) {
-        $titleNode = $xpath->query(".//*[contains(@class, 'title')]", $node)->item(0);
+        $titleNode  = $xpath->query(".//*[contains(@class, 'title')]", $node)->item(0);
         $posterNode = $xpath->query(".//img", $node)->item(0);
-        $linkNode = $xpath->query(".//a", $node)->item(0);
+        $linkNode   = $xpath->query(".//a", $node)->item(0);
 
         $cards[] = [
             'title'  => $titleNode ? trim($titleNode->textContent) : null,
@@ -143,18 +138,16 @@ if ($html === null) {
     exit;
 }
 
-// ধাপ ২: mlbdInlinePlayerData থেকে ডেটা বের করা (যদি থাকে)
+// ধাপ ২: mlbdInlinePlayerData থেকে ডেটা বের করা
 $inlineData = extractInlinePlayerData($html);
 
 // ধাপ ৩: হোমপেজের মুভি কার্ড (ব্যানার/পোস্টার) সংগ্রহ করা
 $movieCards = extractMovieCards($html);
 
-// ধাপ ৪: ভিডিও লিঙ্ক সংগ্রহের চেষ্টা (প্রথমে inline ডেটা থেকে, তারপর Playwright)
+// ধাপ ৪: ভিডিও লিঙ্ক সংগ্রহ
 $videoLinks = [];
 
-// ৪ক. inline ডেটা থেকে ভিডিও লিঙ্ক বের করা
 if ($inlineData !== null) {
-    // inline ডেটার স্ট্রাকচার: episodes[].sources[].url
     if (isset($inlineData['episodes']) && is_array($inlineData['episodes'])) {
         foreach ($inlineData['episodes'] as $episode) {
             if (isset($episode['sources']) && is_array($episode['sources'])) {
@@ -169,7 +162,6 @@ if ($inlineData !== null) {
             }
         }
     }
-    // কিছু ক্ষেত্রে সরাসরি sources[] থাকতে পারে
     if (isset($inlineData['sources']) && is_array($inlineData['sources'])) {
         foreach ($inlineData['sources'] as $source) {
             if (!empty($source['url'])) {
@@ -179,24 +171,21 @@ if ($inlineData !== null) {
     }
 }
 
-// ৪খ. যদি inline ডেটা থেকে কোনো ভিডিও লিঙ্ক না পাওয়া যায়, Playwright চালানো
 if (empty($videoLinks)) {
     $videoLinks = captureVideoLinksWithPlaywright($targetUrl);
 }
 
-// ডুপ্লিকেট সরানো
 $videoLinks = array_values(array_unique($videoLinks));
 
 // ============================================================
-// চূড়ান্ত JSON আউটপুট তৈরি
+// চূড়ান্ত JSON আউটপুট
 // ============================================================
 $output = [
-    'source_url'   => $targetUrl,
-    'scraped_at'   => date('c'), // ISO 8601 ফরম্যাট
-    'movie_cards'  => $movieCards,       // ব্যানার/পোস্টার সহ মুভি কার্ডের তালিকা
-    'video_links'  => $videoLinks,       // ভিডিও স্ট্রিম/ডাউনলোড লিঙ্ক
-    'inline_data'  => $inlineData,       // সম্পূর্ণ inline JSON ডেটা (যদি পাওয়া যায়)
+    'source_url'  => $targetUrl,
+    'scraped_at'  => date('c'),
+    'movie_cards' => $movieCards,
+    'video_links' => $videoLinks,
+    'inline_data' => $inlineData,
 ];
 
-// JSON আউটপুট প্রিন্ট করা (সুন্দর ফরম্যাটে)
 echo json_encode($output, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
