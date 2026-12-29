@@ -1,18 +1,5 @@
 <?php
-/**
- * MovieLinkBD Scraper - Final Fixed api/index.php
- * 
- * ফিচার:
- * ১. CORS + OPTIONS হ্যান্ডলিং
- * ২. mlbdInlinePlayerData ডিকোড (Base64 + LCG XOR)
- * ৩. window.__PD2 JSON পার্সিং (নতুন প্লেয়ার ফরম্যাট)
- * ৪. iframe#mlbdHdFrame ফলো করে ভেতরের পেজ থেকে ডেটা আনা
- * ৫. episodes[] ও sources[] নরমালাইজেশন
- * ৬. ভিডিও প্রক্সি (?proxy=) - নিজের সার্ভার দিয়ে স্ট্রিম
- */
-
 ob_start();
-
 header('Access-Control-Allow-Origin: *');
 header('Access-Control-Allow-Methods: GET, POST, OPTIONS');
 header('Access-Control-Allow-Headers: Content-Type, Authorization, X-Requested-With');
@@ -30,9 +17,6 @@ error_reporting(E_ALL);
 $baseUrl = 'https://3yus3s.movielinkbd.cx';
 $timeout = 20;
 
-// ============================================================
-// ১. URL নরমালাইজেশন
-// ============================================================
 function toAbsoluteUrl(?string $url, string $baseUrl): ?string
 {
     if ($url === null) return null;
@@ -46,9 +30,6 @@ function toAbsoluteUrl(?string $url, string $baseUrl): ?string
     return rtrim($baseUrl, '/') . '/' . ltrim($url, '/');
 }
 
-// ============================================================
-// ২. cURL ফেচ
-// ============================================================
 function fetchHtml(string $url, int $timeout = 20): ?string
 {
     if (!function_exists('curl_init')) return null;
@@ -76,9 +57,6 @@ function fetchHtml(string $url, int $timeout = 20): ?string
     return $html;
 }
 
-// ============================================================
-// ৩. mlbdInlinePlayerData ডিকোড (Base64 + LCG XOR)
-// ============================================================
 function decodeInlinePlayerData(string $html): ?array
 {
     $pattern = '/<script[^>]*id=["\']mlbdInlinePlayerData["\'][^>]*>(.*?)<\/script>/is';
@@ -114,45 +92,79 @@ function decodeInlinePlayerData(string $html): ?array
 }
 
 // ============================================================
-// ৪. window.__PD2 JSON পার্সিং
+// নতুন: __PD2 JSON অবজেক্ট শক্তভাবে বের করা (ব্র্যাকেট ম্যাচিং)
 // ============================================================
 function extractPD2Data(string $html): ?array
 {
-    // প্যাটার্ন ১: window.__PD2 = {...};
-    if (preg_match('/window\.__PD2\s*=\s*(\{.*?\});/s', $html, $m)) {
-        $data = json_decode($m[1], true);
-        if (is_array($data)) return $data;
+    // সমস্ত script ট্যাগ চেক করা
+    if (!preg_match_all('/<script[^>]*>(.*?)<\/script>/is', $html, $scripts)) {
+        return null;
     }
-    // প্যাটার্ন ২: var/let/const __PD2 = {...};
-    if (preg_match('/(?:var|let|const)\s+__PD2\s*=\s*(\{.*?\});/s', $html, $m)) {
-        $data = json_decode($m[1], true);
-        if (is_array($data)) return $data;
-    }
-    // প্যাটার্ন ৩: __PD2["key"] = ... (অবজেক্ট অ্যাসাইনমেন্ট)
-    if (preg_match('/__PD2\s*=\s*(\{.*?\})/s', $html, $m)) {
-        $data = json_decode($m[1], true);
-        if (is_array($data)) return $data;
+
+    foreach ($scripts[1] as $scriptContent) {
+        // window.__PD2 বা __PD2 খোঁজা
+        if (!preg_match('/(?:window\.)?__PD2\s*=\s*/', $scriptContent, $m)) {
+            continue;
+        }
+        $startPos = strpos($scriptContent, $m[0]) + strlen($m[0]);
+        $jsonStr = extractJsonObject($scriptContent, $startPos);
+        if ($jsonStr === null) continue;
+
+        $data = json_decode($jsonStr, true);
+        if (json_last_error() === JSON_ERROR_NONE && is_array($data)) {
+            return $data;
+        }
     }
     return null;
 }
 
-// ============================================================
-// ৫. iframe#mlbdHdFrame থেকে ভেতরের পেজের URL বের করা
-// ============================================================
+function extractJsonObject(string $str, int $startPos): ?string
+{
+    $len = strlen($str);
+    if ($startPos >= $len) return null;
+
+    $startChar = $str[$startPos];
+    if ($startChar !== '{' && $startChar !== '[') return null;
+
+    $openChar  = $startChar;
+    $closeChar = ($startChar === '{') ? '}' : ']';
+
+    $depth = 0;
+    $inString = false;
+    $escape = false;
+
+    for ($i = $startPos; $i < $len; $i++) {
+        $ch = $str[$i];
+
+        if ($inString) {
+            if ($escape) { $escape = false; }
+            elseif ($ch === '\\') { $escape = true; }
+            elseif ($ch === '"') { $inString = false; }
+            continue;
+        }
+
+        if ($ch === '"') { $inString = true; continue; }
+
+        if ($ch === $openChar) {
+            $depth++;
+        } elseif ($ch === $closeChar) {
+            $depth--;
+            if ($depth === 0) {
+                return substr($str, $startPos, $i - $startPos + 1);
+            }
+        }
+    }
+    return null;
+}
+
 function extractHdFrameUrl(string $html, string $baseUrl): ?string
 {
     if (preg_match('/<iframe[^>]*id=["\']mlbdHdFrame["\'][^>]*src=["\']([^"\']+)["\']/i', $html, $m)) {
         return toAbsoluteUrl($m[1], $baseUrl);
     }
-    if (preg_match('/<iframe[^>]*src=["\']([^"\']*\/p\/[^"\']+)["\'][^>]*id=["\']mlbdHdFrame["\']/i', $html, $m)) {
-        return toAbsoluteUrl($m[1], $baseUrl);
-    }
     return null;
 }
 
-// ============================================================
-// ৬. ভিডিওর ধরন
-// ============================================================
 function detectVideoType(string $url): string
 {
     $u = strtolower($url);
@@ -163,32 +175,53 @@ function detectVideoType(string $url): string
 }
 
 // ============================================================
-// ৭. episodes[] ও sources[] নরমালাইজেশন
+// আপডেট: __PD2 থেকে sources এবং episodes নরমালাইজেশন
 // ============================================================
-function normalizeEpisodes(?array $inline, string $baseUrl): array
+function normalizeEpisodes(?array $pd2, ?array $inline, string $baseUrl): array
 {
     $episodes = [];
-    if (!$inline) return $episodes;
 
-    // বিভিন্ন সম্ভাব্য কী
-    $rawEpisodes = $inline['episodes'] ?? $inline['ep'] ?? $inline['items'] ?? null;
+    // প্রথমে __PD2 থেকে episodes খোঁজা (এখানেই আসল sources থাকে)
+    $rawEpisodes = null;
+
+    if ($pd2 !== null) {
+        $rawEpisodes = $pd2['episodes'] ?? $pd2['ep'] ?? $pd2['items'] ?? null;
+        // যদি সরাসরি sources থাকে (সিঙ্গেল মুভি)
+        if (empty($rawEpisodes) && isset($pd2['sources']) && is_array($pd2['sources'])) {
+            $rawEpisodes = [['title' => $pd2['title'] ?? 'Full Movie', 'sources' => $pd2['sources']]];
+        }
+    }
+
+    // __PD2-তে না পেলে inline থেকে চেষ্টা
+    if (empty($rawEpisodes) && $inline !== null) {
+        $rawEpisodes = $inline['episodes'] ?? $inline['ep'] ?? $inline['items'] ?? null;
+        if (empty($rawEpisodes) && isset($inline['sources']) && is_array($inline['sources'])) {
+            $rawEpisodes = [['title' => $inline['title'] ?? 'Full Movie', 'sources' => $inline['sources']]];
+        }
+    }
 
     if (is_array($rawEpisodes) && count($rawEpisodes) > 0) {
         if (array_keys($rawEpisodes) !== range(0, count($rawEpisodes) - 1)) {
             $rawEpisodes = array_values($rawEpisodes);
         }
+
         foreach ($rawEpisodes as $i => $ep) {
             if (!is_array($ep)) continue;
+
             $epTitle = $ep['label'] ?? $ep['title'] ?? $ep['name'] ?? ('এপিসোড ' . ($i + 1));
             $sources = [];
-            $rawSources = $ep['sources'] ?? $ep['servers'] ?? $ep['links'] ?? [];
+
+            $rawSources = $ep['sources'] ?? $ep['servers'] ?? $ep['links'] ?? $ep['streams'] ?? [];
+
             if (is_array($rawSources)) {
                 foreach ($rawSources as $sIdx => $src) {
                     if (is_string($src)) {
                         $url = toAbsoluteUrl($src, $baseUrl);
-                        if ($url) $sources[] = ['label' => 'Source ' . ($sIdx + 1), 'url' => $url, 'type' => detectVideoType($url)];
+                        if ($url) {
+                            $sources[] = ['label' => 'Source ' . ($sIdx + 1), 'url' => $url, 'type' => detectVideoType($url)];
+                        }
                     } elseif (is_array($src)) {
-                        $url = $src['url'] ?? $src['file'] ?? $src['link'] ?? $src['src'] ?? '';
+                        $url = $src['url'] ?? $src['file'] ?? $src['link'] ?? $src['src'] ?? $src['stream_url'] ?? '';
                         $url = toAbsoluteUrl($url, $baseUrl);
                         if ($url) {
                             $sources[] = [
@@ -197,7 +230,7 @@ function normalizeEpisodes(?array $inline, string $baseUrl): array
                                 'type'  => detectVideoType($url),
                             ];
                         }
-                        $dl = $src['download_url'] ?? '';
+                        $dl = $src['download_url'] ?? $src['download'] ?? '';
                         $dl = toAbsoluteUrl($dl, $baseUrl);
                         if ($dl && $dl !== $url) {
                             $sources[] = [
@@ -209,43 +242,21 @@ function normalizeEpisodes(?array $inline, string $baseUrl): array
                     }
                 }
             }
-            $episodes[] = ['title' => trim((string)$epTitle), 'sources' => $sources];
+
+            $episodes[] = [
+                'title'   => trim((string)$epTitle),
+                'sources' => $sources,
+            ];
         }
     }
 
-    // সরাসরি sources[] থাকলে
-    if (empty($episodes) && isset($inline['sources']) && is_array($inline['sources'])) {
-        $sources = [];
-        foreach ($inline['sources'] as $sIdx => $src) {
-            if (is_string($src)) {
-                $url = toAbsoluteUrl($src, $baseUrl);
-                if ($url) $sources[] = ['label' => 'Source ' . ($sIdx + 1), 'url' => $url, 'type' => detectVideoType($url)];
-            } elseif (is_array($src)) {
-                $url = $src['url'] ?? $src['file'] ?? $src['link'] ?? '';
-                $url = toAbsoluteUrl($url, $baseUrl);
-                if ($url) {
-                    $sources[] = [
-                        'label' => $src['quality'] ?? $src['label'] ?? $src['name'] ?? ('Source ' . ($sIdx + 1)),
-                        'url'   => $url,
-                        'type'  => detectVideoType($url),
-                    ];
-                }
-            }
-        }
-        if (!empty($sources)) {
-            $episodes[] = ['title' => $inline['title'] ?? 'Full Movie', 'sources' => $sources];
-        }
-    }
     return $episodes;
 }
 
-// ============================================================
-// ৮. ভিডিও প্রক্সি
-// ============================================================
 function proxyVideo(string $url, string $referer): void
 {
     $host = parse_url($url, PHP_URL_HOST);
-    $allowedHosts = ['movielinkbd', 'dramalinkbd', 'fsldownload', 'movielinkapp'];
+    $allowedHosts = ['movielinkbd', 'dramalinkbd', 'fsldownload', 'movielinkapp', 'dramalinkbd.tv'];
     $ok = false;
     foreach ($allowedHosts as $h) {
         if ($host && stripos($host, $h) !== false) { $ok = true; break; }
@@ -274,125 +285,6 @@ function proxyVideo(string $url, string $referer): void
     exit;
 }
 
-// ============================================================
-// ৯. মূল কার্যক্রম
-// ============================================================
-try {
-    // ভিডিও প্রক্সি
-    if (isset($_GET['proxy'])) {
-        $proxyUrl = base64_decode($_GET['proxy'], true);
-        if (!$proxyUrl) { http_response_code(400); exit('Invalid proxy'); }
-        $referer = $_GET['referer'] ?? $baseUrl . '/';
-        header_remove('Content-Type');
-        proxyVideo($proxyUrl, $referer);
-    }
-
-    $requestedPath = isset($_GET['url']) ? trim((string)$_GET['url']) : '';
-    $isDetail      = $requestedPath !== '';
-
-    if ($isDetail) {
-        $targetUrl = toAbsoluteUrl($requestedPath, $baseUrl);
-        $host = parse_url($targetUrl, PHP_URL_HOST);
-        if (!$host || stripos($host, 'movielinkbd') === false) {
-            throw new Exception('অনুমোদিত ডোমেইন নয়');
-        }
-    } else {
-        $targetUrl = rtrim($baseUrl, '/') . '/';
-    }
-
-    $html = fetchHtml($targetUrl, $timeout);
-    if ($html === null) {
-        if (ob_get_level() > 0) ob_end_clean();
-        http_response_code(502);
-        echo json_encode(['success' => false, 'error' => 'টার্গেট সাইট থেকে ডেটা আনা যায়নি।'], JSON_UNESCAPED_UNICODE);
-        exit;
-    }
-
-    // ---- ডিকোডিং চেষ্টা: প্রথমে mlbdInlinePlayerData, তারপর window.__PD2 ----
-    $inlineData = decodeInlinePlayerData($html);
-    if ($inlineData === null) {
-        $inlineData = extractPD2Data($html);
-    }
-
-    // ---- যদি এখনো না পাওয়া যায়, iframe#mlbdHdFrame ফলো করা ----
-    if ($inlineData === null) {
-        $hdFrameUrl = extractHdFrameUrl($html, $baseUrl);
-        if ($hdFrameUrl) {
-            $frameHtml = fetchHtml($hdFrameUrl, $timeout);
-            if ($frameHtml !== null) {
-                $inlineData = decodeInlinePlayerData($frameHtml);
-                if ($inlineData === null) {
-                    $inlineData = extractPD2Data($frameHtml);
-                }
-            }
-        }
-    }
-
-    // ---- ডিটেইল মোড ----
-    if ($isDetail) {
-        $meta = extractDetailMeta($html, $inlineData, $baseUrl);
-        $episodes = normalizeEpisodes($inlineData, $baseUrl);
-
-        $proxyBase = (isset($_SERVER['HTTPS']) ? 'https://' : 'http://') . $_SERVER['HTTP_HOST'] . $_SERVER['PHP_SELF'];
-        foreach ($episodes as &$ep) {
-            foreach ($ep['sources'] as &$src) {
-                $encoded = base64_encode($src['url']);
-                $src['proxy_url'] = $proxyBase . '?proxy=' . urlencode($encoded) . '&referer=' . urlencode($targetUrl);
-            }
-        }
-        unset($ep, $src);
-
-        $videoLinks = [];
-        foreach ($episodes as $ep) {
-            foreach ($ep['sources'] as $src) {
-                $videoLinks[] = $src['proxy_url'];
-            }
-        }
-
-        $output = [
-            'success'     => true,
-            'mode'        => 'detail',
-            'source_url'  => $targetUrl,
-            'scraped_at'  => date('c'),
-            'title'       => $meta['title'] ?: 'শিরোনাম নেই',
-            'poster'      => $meta['poster'],
-            'banner'      => $meta['banner'] ?: $meta['poster'],
-            'description' => $meta['description'],
-            'episodes'    => $episodes,
-            'video_links' => array_values(array_unique($videoLinks)),
-            'debug'       => [
-                'inline_decoded' => $inlineData !== null,
-                'pd2_found'      => extractPD2Data($html) !== null,
-                'hd_frame_followed' => isset($hdFrameUrl) && $hdFrameUrl !== null,
-            ],
-        ];
-    } else {
-        // ---- ক্যাটালগ মোড (হোমপেজ) ----
-        $movieCards = extractMovieCards($html, $baseUrl);
-        $output = [
-            'success'     => true,
-            'mode'        => 'catalog',
-            'source_url'  => $targetUrl,
-            'scraped_at'  => date('c'),
-            'total_cards' => count($movieCards),
-            'movie_cards' => $movieCards,
-        ];
-    }
-
-    if (ob_get_level() > 0) ob_end_clean();
-    echo json_encode($output, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
-    exit;
-
-} catch (Throwable $e) {
-    if (ob_get_level() > 0) ob_end_clean();
-    http_response_code(500);
-    echo json_encode(['success' => false, 'error' => 'Server error: ' . $e->getMessage()], JSON_UNESCAPED_UNICODE);
-    exit;
-}
-
-// ============================================================
-// ১০. সহায়ক: মেটা এক্সট্রাকশন
-// ============================================================
 function extractDetailMeta(string $html, ?array $inline, string $baseUrl): array
 {
     $meta = ['title' => $inline['title'] ?? null, 'poster' => null, 'banner' => null, 'description' => null];
@@ -466,4 +358,116 @@ function extractMovieCards(string $html, string $baseUrl): array
         }
     }
     return $cards;
+}
+
+// ============================================================
+// মূল কার্যক্রম
+// ============================================================
+try {
+    if (isset($_GET['proxy'])) {
+        $proxyUrl = base64_decode($_GET['proxy'], true);
+        if (!$proxyUrl) { http_response_code(400); exit('Invalid proxy'); }
+        $referer = $_GET['referer'] ?? $baseUrl . '/';
+        header_remove('Content-Type');
+        proxyVideo($proxyUrl, $referer);
+    }
+
+    $requestedPath = isset($_GET['url']) ? trim((string)$_GET['url']) : '';
+    $isDetail      = $requestedPath !== '';
+
+    if ($isDetail) {
+        $targetUrl = toAbsoluteUrl($requestedPath, $baseUrl);
+        $host = parse_url($targetUrl, PHP_URL_HOST);
+        if (!$host || stripos($host, 'movielinkbd') === false) {
+            throw new Exception('অনুমোদিত ডোমেইন নয়');
+        }
+    } else {
+        $targetUrl = rtrim($baseUrl, '/') . '/';
+    }
+
+    $html = fetchHtml($targetUrl, $timeout);
+    if ($html === null) {
+        if (ob_get_level() > 0) ob_end_clean();
+        http_response_code(502);
+        echo json_encode(['success' => false, 'error' => 'টার্গেট সাইট থেকে ডেটা আনা যায়নি।'], JSON_UNESCAPED_UNICODE);
+        exit;
+    }
+
+    // ---- ১. ডিটেইল পেজ থেকে mlbdInlinePlayerData ডিকোড (মেটাডেটার জন্য) ----
+    $inlineData = decodeInlinePlayerData($html);
+
+    // ---- ২. সবসময় iframe#mlbdHdFrame ফলো করা (আসল ভিডিও সোর্সের জন্য) ----
+    $pd2Data = null;
+    $hdFrameUrl = extractHdFrameUrl($html, $baseUrl);
+    if ($hdFrameUrl) {
+        $frameHtml = fetchHtml($hdFrameUrl, $timeout);
+        if ($frameHtml !== null) {
+            $pd2Data = extractPD2Data($frameHtml);
+            // ফ্রেমের ভেতরেও mlbdInlinePlayerData থাকতে পারে
+            if ($pd2Data === null) {
+                $pd2Data = decodeInlinePlayerData($frameHtml);
+            }
+        }
+    }
+
+    if ($isDetail) {
+        $meta = extractDetailMeta($html, $inlineData, $baseUrl);
+
+        // __PD2 থেকে episodes নেওয়া (সেখানে sources থাকে), না পেলে inline থেকে
+        $episodes = normalizeEpisodes($pd2Data, $inlineData, $baseUrl);
+
+        $proxyBase = (isset($_SERVER['HTTPS']) ? 'https://' : 'http://') . $_SERVER['HTTP_HOST'] . $_SERVER['PHP_SELF'];
+        foreach ($episodes as &$ep) {
+            foreach ($ep['sources'] as &$src) {
+                $encoded = base64_encode($src['url']);
+                $src['proxy_url'] = $proxyBase . '?proxy=' . urlencode($encoded) . '&referer=' . urlencode($targetUrl);
+            }
+        }
+        unset($ep, $src);
+
+        $videoLinks = [];
+        foreach ($episodes as $ep) {
+            foreach ($ep['sources'] as $src) {
+                $videoLinks[] = $src['proxy_url'];
+            }
+        }
+
+        $output = [
+            'success'     => true,
+            'mode'        => 'detail',
+            'source_url'  => $targetUrl,
+            'scraped_at'  => date('c'),
+            'title'       => $meta['title'] ?: 'শিরোনাম নেই',
+            'poster'      => $meta['poster'],
+            'banner'      => $meta['banner'] ?: $meta['poster'],
+            'description' => $meta['description'],
+            'episodes'    => $episodes,
+            'video_links' => array_values(array_unique($videoLinks)),
+            'debug'       => [
+                'inline_decoded'    => $inlineData !== null,
+                'pd2_found'         => $pd2Data !== null,
+                'hd_frame_followed' => $hdFrameUrl !== null,
+            ],
+        ];
+    } else {
+        $movieCards = extractMovieCards($html, $baseUrl);
+        $output = [
+            'success'     => true,
+            'mode'        => 'catalog',
+            'source_url'  => $targetUrl,
+            'scraped_at'  => date('c'),
+            'total_cards' => count($movieCards),
+            'movie_cards' => $movieCards,
+        ];
+    }
+
+    if (ob_get_level() > 0) ob_end_clean();
+    echo json_encode($output, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+    exit;
+
+} catch (Throwable $e) {
+    if (ob_get_level() > 0) ob_end_clean();
+    http_response_code(500);
+    echo json_encode(['success' => false, 'error' => 'Server error: ' . $e->getMessage()], JSON_UNESCAPED_UNICODE);
+    exit;
 }
