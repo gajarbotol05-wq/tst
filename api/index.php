@@ -4,18 +4,12 @@
  * 
  * ফিচার:
  * ১. CORS + OPTIONS হ্যান্ডলিং
- * ২. ob_start() দিয়ে পরিষ্কার JSON আউটপুট
- * ৩. mlbdInlinePlayerData ডিকোড (Base64 + LCG XOR)
- * ৪. সব আপেক্ষিক লিংক -> পূর্ণ URL
- * ৫. আসল পোস্টার/ব্যানার এক্সট্রাকশন
- * ৬. ডুপ্লিকেট কার্ড বাদ
- * ৭. episodes[] ও sources[] নরমালাইজেশন
- * ৮. data-dl ডাউনলোড লিংক ডিকোড (ফলব্যাক)
+ * ২. mlbdInlinePlayerData ডিকোড (Base64 + LCG XOR) - সঠিক অ্যালগরিদম
+ * ৩. episodes[] ও sources[] নরমালাইজেশন
+ * ৪. ভিডিও প্রক্সি (?proxy=) - নিজের সার্ভার দিয়ে স্ট্রিম, সোর্স লুকানো
+ * ৫. সব আপেক্ষিক লিংক -> পূর্ণ URL
  */
 
-// ============================================================
-// ১. বাফারিং ও হেডার
-// ============================================================
 ob_start();
 
 header('Access-Control-Allow-Origin: *');
@@ -32,14 +26,11 @@ ini_set('display_errors', 0);
 ini_set('display_startup_errors', 0);
 error_reporting(E_ALL);
 
-// ============================================================
-// ২. কনফিগারেশন
-// ============================================================
 $baseUrl = 'https://3yus3s.movielinkbd.cx';
 $timeout = 25;
 
 // ============================================================
-// ৩. সহায়ক ফাংশন: URL নরমালাইজেশন
+// ১. সহায়ক ফাংশন: URL নরমালাইজেশন
 // ============================================================
 function toAbsoluteUrl(?string $url, string $baseUrl): ?string
 {
@@ -58,7 +49,7 @@ function toAbsoluteUrl(?string $url, string $baseUrl): ?string
 }
 
 // ============================================================
-// ৪. cURL ফেচ (ব্রাউজার-সদৃশ হেডার)
+// ২. cURL ফেচ
 // ============================================================
 function fetchHtml(string $url, int $timeout = 25): ?string
 {
@@ -95,25 +86,29 @@ function fetchHtml(string $url, int $timeout = 25): ?string
 }
 
 // ============================================================
-// ৫. mlbdInlinePlayerData ডিকোড (Base64 + LCG XOR)
+// ৩. mlbdInlinePlayerData ডিকোড (Base64 + LCG XOR) - সঠিক অ্যালগরিদম
 // ============================================================
 function decodeInlinePlayerData(string $html): ?array
 {
+    // স্ক্রিপ্ট ট্যাগের ভেতরের বডি খোঁজা
     $pattern = '/<script[^>]*id=["\']mlbdInlinePlayerData["\'][^>]*>(.*?)<\/script>/is';
     if (!preg_match($pattern, $html, $m)) return null;
 
-    $fullTag    = $m[0];
     $base64Body = trim($m[1]);
     if ($base64Body === '') return null;
 
     // data-s (হেক্স সিড) ও data-r (রাউন্ড) বের করা
-    $seed   = 0;
+    // ট্যাগের আশেপাশের ৫০০ অক্ষরের ভেতর থেকে খোঁজা হয় (ওপেন-সোর্স প্যাটার্ন অনুযায়ী)
+    $tagStart = max(0, strpos($html, $m[0]) - 500);
+    $tagSnippet = substr($html, $tagStart, strlen($m[0]) + 1000);
+
+    $seed = 0;
     $rounds = 0;
 
-    if (preg_match('/data-s=["\']([0-9a-fA-F]+)["\']/', $fullTag, $sm)) {
-        $seed = intval(preg_replace('/^0x/i', '', $sm[1]), 16) & 0xFFFFFFFF;
+    if (preg_match('/data-s=["\']([0-9a-fA-F]+)["\']/', $tagSnippet, $sm)) {
+        $seed = intval($sm[1], 16) & 0xFFFFFFFF;
     }
-    if (preg_match('/data-r=["\'](\d+)["\']/', $fullTag, $rm)) {
+    if (preg_match('/data-r=["\'](\d+)["\']/', $tagSnippet, $rm)) {
         $rounds = (int)$rm[1];
     }
 
@@ -146,98 +141,7 @@ function decodeInlinePlayerData(string $html): ?array
 }
 
 // ============================================================
-// ৬. <img> থেকে আসল পোস্টার বের করা
-// ============================================================
-function extractPosterFromImg(DOMElement $img, string $baseUrl): ?string
-{
-    $attrs = ['data-src', 'data-lazy-src', 'data-original', 'data-poster', 'data-img', 'data-image', 'src'];
-    foreach ($attrs as $attr) {
-        $val = $img->getAttribute($attr);
-        if ($val && stripos($val, 'data:image/svg+xml') !== 0) {
-            return toAbsoluteUrl($val, $baseUrl);
-        }
-    }
-
-    $srcset = $img->getAttribute('srcset');
-    if ($srcset) {
-        $parts = preg_split('/\s*,\s*/', trim($srcset));
-        if (!empty($parts[0])) {
-            $first = preg_split('/\s+/', trim($parts[0]))[0];
-            if ($first) return toAbsoluteUrl($first, $baseUrl);
-        }
-    }
-    return null;
-}
-
-// ============================================================
-// ৭. হোমপেজ/লিস্ট পেজ থেকে কার্ড সংগ্রহ
-// ============================================================
-function extractMovieCards(string $html, string $baseUrl): array
-{
-    $cards = [];
-    $dom   = new DOMDocument();
-    @$dom->loadHTML('<?xml encoding="UTF-8">' . $html);
-    $xpath = new DOMXPath($dom);
-
-    $seen  = [];
-    $links = $xpath->query("//a[contains(@href, '/movie/') or contains(@href, '/series/') or contains(@href, '/anime/') or contains(@href, '/drama/')]");
-
-    if ($links) {
-        foreach ($links as $a) {
-            /** @var DOMElement $a */
-            $href = trim($a->getAttribute('href'));
-            if ($href === '') continue;
-            $fullLink = toAbsoluteUrl($href, $baseUrl);
-            if (!$fullLink || isset($seen[$fullLink])) continue;
-
-            $poster = null;
-            $imgs   = $xpath->query(".//img", $a);
-            if ($imgs && $imgs->length > 0) {
-                $poster = extractPosterFromImg($imgs->item(0), $baseUrl);
-            }
-            if (!$poster) {
-                $style = $a->getAttribute('style');
-                if ($style && preg_match('/url\((["\']?)(.*?)\1\)/i', $style, $mm)) {
-                    $poster = toAbsoluteUrl($mm[2], $baseUrl);
-                }
-            }
-
-            $title = trim($a->getAttribute('title'));
-            if ($title === '' && $imgs && $imgs->length > 0) {
-                $title = trim($imgs->item(0)->getAttribute('alt'));
-            }
-            if ($title === '') {
-                $titleNodes = $xpath->query(".//*[contains(@class,'title') or contains(@class,'name') or self::h2 or self::h3 or self::h4]", $a);
-                if ($titleNodes && $titleNodes->length > 0) {
-                    $title = trim($titleNodes->item(0)->textContent);
-                }
-            }
-            if ($title === '') {
-                $title = trim(preg_replace('/\s+/', ' ', $a->textContent));
-            }
-            if (!$poster && $title === '') continue;
-
-            $seen[$fullLink] = true;
-
-            $cat = 'movie';
-            if (stripos($href, '/series/') !== false) $cat = 'series';
-            elseif (stripos($href, '/anime/') !== false) $cat = 'anime';
-            elseif (stripos($href, '/drama/') !== false) $cat = 'drama';
-
-            $cards[] = [
-                'title'    => $title !== '' ? $title : 'শিরোনাম নেই',
-                'poster'   => $poster,
-                'link'     => $fullLink,
-                'path'     => parse_url($fullLink, PHP_URL_PATH) ?: $href,
-                'category' => $cat,
-            ];
-        }
-    }
-    return $cards;
-}
-
-// ============================================================
-// ৮. ভিডিও টাইপ নির্ণয়
+// ৪. ভিডিওর ধরন নির্ণয়
 // ============================================================
 function detectVideoType(string $url): string
 {
@@ -249,17 +153,17 @@ function detectVideoType(string $url): string
 }
 
 // ============================================================
-// ৯. episodes[] ও sources[] নরমালাইজেশন
+// ৫. episodes[] ও sources[] নরমালাইজেশন
 // ============================================================
 function normalizeEpisodes(?array $inline, string $baseUrl): array
 {
     $episodes = [];
     if (!$inline) return $episodes;
 
-    $rawEpisodes = $inline['episodes'] ?? $inline['ep'] ?? null;
+    // সাইটের ডেটায় episodes[] থাকে
+    $rawEpisodes = $inline['episodes'] ?? null;
 
     if (is_array($rawEpisodes) && count($rawEpisodes) > 0) {
-        // অবজেক্ট হলে অ্যারেতে রূপান্তর
         if (array_keys($rawEpisodes) !== range(0, count($rawEpisodes) - 1)) {
             $rawEpisodes = array_values($rawEpisodes);
         }
@@ -343,9 +247,9 @@ function normalizeEpisodes(?array $inline, string $baseUrl): array
 }
 
 // ============================================================
-// ১০. ডিটেইল মেটা (পোস্টার, ব্যানার, বর্ণনা)
+// ৬. ডিটেইল মেটা (পোস্টার, ব্যানার, বর্ণনা)
 // ============================================================
-function extractDetailMeta(string $html, ?array $inline, string $baseUrl, string $targetUrl): array
+function extractDetailMeta(string $html, ?array $inline, string $baseUrl): array
 {
     $meta = [
         'title'       => $inline['title'] ?? null,
@@ -362,41 +266,19 @@ function extractDetailMeta(string $html, ?array $inline, string $baseUrl, string
     if ($ogImage && $ogImage->length > 0) {
         $meta['banner'] = toAbsoluteUrl($ogImage->item(0)->nodeValue, $baseUrl);
     }
-    $twImage = $xpath->query("//meta[@name='twitter:image']/@content");
-    if ($twImage && $twImage->length > 0 && !$meta['banner']) {
-        $meta['banner'] = toAbsoluteUrl($twImage->item(0)->nodeValue, $baseUrl);
-    }
-
     if ($inline) {
-        $p = $inline['poster'] ?? $inline['image'] ?? $inline['thumbnail'] ?? null;
+        $p = $inline['poster'] ?? $inline['image'] ?? null;
         if ($p) $meta['poster'] = toAbsoluteUrl($p, $baseUrl);
-        $b = $inline['banner'] ?? $inline['backdrop'] ?? $inline['cover'] ?? null;
-        if ($b) $meta['banner'] = toAbsoluteUrl($b, $baseUrl);
         if (!empty($inline['description'])) $meta['description'] = $inline['description'];
     }
-
-    if (!$meta['poster']) {
-        $imgs = $xpath->query("//div[contains(@class,'poster')]//img | //img[contains(@class,'poster')] | //article//img | //main//img");
-        if ($imgs) {
-            foreach ($imgs as $img) {
-                $p = extractPosterFromImg($img, $baseUrl);
-                if ($p) { $meta['poster'] = $p; break; }
-            }
-        }
-    }
-
     if (!$meta['poster'] && $meta['banner']) $meta['poster'] = $meta['banner'];
 
     if (!$meta['title']) {
         $h1 = $xpath->query("//h1");
         if ($h1 && $h1->length > 0) $meta['title'] = trim($h1->item(0)->textContent);
-        elseif (preg_match('/<title>(.*?)<\/title>/is', $html, $mm)) {
-            $meta['title'] = trim(html_entity_decode($mm[1]));
-        }
     }
-
     if (!$meta['description']) {
-        $desc = $xpath->query("//meta[@name='description']/@content | //meta[@property='og:description']/@content");
+        $desc = $xpath->query("//meta[@name='description']/@content");
         if ($desc && $desc->length > 0) $meta['description'] = trim($desc->item(0)->nodeValue);
     }
 
@@ -404,9 +286,116 @@ function extractDetailMeta(string $html, ?array $inline, string $baseUrl, string
 }
 
 // ============================================================
-// ১১. মূল কার্যক্রম
+// ৭. হোমপেজ/লিস্ট পেজ থেকে কার্ড সংগ্রহ
+// ============================================================
+function extractMovieCards(string $html, string $baseUrl): array
+{
+    $cards = [];
+    $dom   = new DOMDocument();
+    @$dom->loadHTML('<?xml encoding="UTF-8">' . $html);
+    $xpath = new DOMXPath($dom);
+
+    $seen  = [];
+    $links = $xpath->query("//a[contains(@href, '/movie/') or contains(@href, '/series/') or contains(@href, '/anime/') or contains(@href, '/drama/')]");
+
+    if ($links) {
+        foreach ($links as $a) {
+            $href = trim($a->getAttribute('href'));
+            if ($href === '') continue;
+            $fullLink = toAbsoluteUrl($href, $baseUrl);
+            if (!$fullLink || isset($seen[$fullLink])) continue;
+
+            $poster = null;
+            $imgs   = $xpath->query(".//img", $a);
+            if ($imgs && $imgs->length > 0) {
+                $img = $imgs->item(0);
+                $src = $img->getAttribute('data-src') ?: $img->getAttribute('src');
+                if ($src && stripos($src, 'data:image/svg+xml') !== 0) {
+                    $poster = toAbsoluteUrl($src, $baseUrl);
+                }
+            }
+
+            $title = trim($a->getAttribute('title'));
+            if ($title === '' && $imgs && $imgs->length > 0) {
+                $title = trim($imgs->item(0)->getAttribute('alt'));
+            }
+            if ($title === '') {
+                $title = trim(preg_replace('/\s+/', ' ', $a->textContent));
+            }
+            if (!$poster && $title === '') continue;
+
+            $seen[$fullLink] = true;
+
+            $cat = 'movie';
+            if (stripos($href, '/series/') !== false) $cat = 'series';
+            elseif (stripos($href, '/anime/') !== false) $cat = 'anime';
+            elseif (stripos($href, '/drama/') !== false) $cat = 'drama';
+
+            $cards[] = [
+                'title'    => $title !== '' ? $title : 'শিরোনাম নেই',
+                'poster'   => $poster,
+                'link'     => $fullLink,
+                'path'     => parse_url($fullLink, PHP_URL_PATH) ?: $href,
+                'category' => $cat,
+            ];
+        }
+    }
+    return $cards;
+}
+
+// ============================================================
+// ৮. ভিডিও প্রক্সি - নিজের সার্ভার দিয়ে স্ট্রিম করা
+// ============================================================
+function proxyVideo(string $url, string $referer): void
+{
+    // নিরাপত্তা: শুধু movielinkbd বা CDN ডোমেইন অনুমোদিত
+    $host = parse_url($url, PHP_URL_HOST);
+    if (!$host || (stripos($host, 'movielinkbd') === false && stripos($host, 'dramalinkbd') === false && stripos($host, 'fsldownload') === false)) {
+        http_response_code(403);
+        exit('Forbidden');
+    }
+
+    $ch = curl_init($url);
+    curl_setopt_array($ch, [
+        CURLOPT_RETURNTRANSFER => false,
+        CURLOPT_FOLLOWLOCATION => true,
+        CURLOPT_MAXREDIRS      => 5,
+        CURLOPT_TIMEOUT        => 0,
+        CURLOPT_CONNECTTIMEOUT => 15,
+        CURLOPT_SSL_VERIFYPEER => false,
+        CURLOPT_SSL_VERIFYHOST => 0,
+        CURLOPT_USERAGENT      => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+        CURLOPT_HTTPHEADER     => [
+            'Referer: ' . $referer,
+            'Origin: https://3yus3s.movielinkbd.cx',
+            'Accept: */*',
+            'Range: ' . ($_SERVER['HTTP_RANGE'] ?? 'bytes=0-'),
+        ],
+    ]);
+
+    // curl_exec সরাসরি আউটপুটে পাঠাবে
+    curl_exec($ch);
+    $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+    curl_close($ch);
+    exit;
+}
+
+// ============================================================
+// ৯. মূল কার্যক্রম
 // ============================================================
 try {
+    // ভিডিও প্রক্সি মোড
+    if (isset($_GET['proxy'])) {
+        $proxyUrl = base64_decode($_GET['proxy'], true);
+        if (!$proxyUrl) {
+            http_response_code(400);
+            exit('Invalid proxy URL');
+        }
+        $referer = $_GET['referer'] ?? $baseUrl . '/';
+        header_remove('Content-Type'); // প্রক্সিতে JSON হেডার থাকবে না
+        proxyVideo($proxyUrl, $referer);
+    }
+
     $requestedPath = isset($_GET['url']) ? trim((string)$_GET['url']) : '';
     $isDetail      = $requestedPath !== '';
 
@@ -436,13 +425,24 @@ try {
     $inlineData = decodeInlinePlayerData($html);
 
     if ($isDetail) {
-        $meta     = extractDetailMeta($html, $inlineData, $baseUrl, $targetUrl);
+        $meta     = extractDetailMeta($html, $inlineData, $baseUrl);
         $episodes = normalizeEpisodes($inlineData, $baseUrl);
+
+        // প্রতিটি সোর্সের জন্য প্রক্সি URL তৈরি করা
+        $proxyBase = (isset($_SERVER['HTTPS']) ? 'https://' : 'http://') . $_SERVER['HTTP_HOST'] . $_SERVER['PHP_SELF'];
+
+        foreach ($episodes as &$ep) {
+            foreach ($ep['sources'] as &$src) {
+                $encoded = base64_encode($src['url']);
+                $src['proxy_url'] = $proxyBase . '?proxy=' . urlencode($encoded) . '&referer=' . urlencode($targetUrl);
+            }
+        }
+        unset($ep, $src);
 
         $videoLinks = [];
         foreach ($episodes as $ep) {
             foreach ($ep['sources'] as $src) {
-                $videoLinks[] = $src['url'];
+                $videoLinks[] = $src['proxy_url']; // প্রক্সি URL গুলোই দেওয়া হবে
             }
         }
         $videoLinks = array_values(array_unique($videoLinks));
@@ -462,7 +462,6 @@ try {
         ];
     } else {
         $movieCards = extractMovieCards($html, $baseUrl);
-
         $output = [
             'success'     => true,
             'mode'        => 'catalog',
