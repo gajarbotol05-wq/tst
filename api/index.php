@@ -1,191 +1,276 @@
 <?php
 /**
- * MovieLinkBD Scraper - index.php
- *
- * এই স্ক্রিপ্টটি https://3yus3s.movielinkbd.cx/ থেকে ডেটা (ব্যানার, পোস্টার, ভিডিও লিঙ্ক)
- * স্ক্র্যাপ করে JSON ফরম্যাটে আউটপুট দেয়।
+ * MovieLinkBD Scraper - Fixed index.php
+ * CORS সহ, Vercel ও সাধারণ PHP হোস্টিংয়ে কাজ করবে।
  */
 
 // ============================================================
-// এরর দেখানোর সেটিং (ডিবাগিংয়ের জন্য)
+// CORS হেডার (সবার আগে থাকতে হবে)
 // ============================================================
-ini_set('display_errors', 1);
-ini_set('display_startup_errors', 1);
+header('Access-Control-Allow-Origin: *');
+header('Access-Control-Allow-Methods: GET, POST, OPTIONS');
+header('Access-Control-Allow-Headers: Content-Type, Authorization, X-Requested-With');
+header('Content-Type: application/json; charset=utf-8');
+
+// প্রি-ফ্লাইট রিকোয়েস্ট হ্যান্ডল
+if (isset($_SERVER['REQUEST_METHOD']) && $_SERVER['REQUEST_METHOD'] === 'OPTIONS') {
+    http_response_code(204);
+    exit;
+}
+
+// ============================================================
+// এরর সরাসরি আউটপুটে না দিয়ে JSON পরিষ্কার রাখা
+// ============================================================
+ini_set('display_errors', 0);
+ini_set('display_startup_errors', 0);
 error_reporting(E_ALL);
 
 // ============================================================
 // কনফিগারেশন
 // ============================================================
 $targetUrl = 'https://3yus3s.movielinkbd.cx/';
-$timeout = 30;
-
-// আউটপুট হেডার
-header('Content-Type: application/json; charset=utf-8');
+$timeout   = 25;
 
 // ============================================================
-// সহায়ক ফাংশন: cURL দিয়ে HTML ফেচ করা
+// cURL দিয়ে HTML ফেচ
 // ============================================================
-function fetchHtml(string $url, int $timeout = 30): ?string
+function fetchHtml(string $url, int $timeout = 25): ?string
 {
+    if (!function_exists('curl_init')) {
+        return null;
+    }
+
     $ch = curl_init($url);
     curl_setopt_array($ch, [
         CURLOPT_RETURNTRANSFER => true,
         CURLOPT_FOLLOWLOCATION => true,
+        CURLOPT_MAXREDIRS      => 5,
         CURLOPT_TIMEOUT        => $timeout,
+        CURLOPT_CONNECTTIMEOUT => 10,
         CURLOPT_SSL_VERIFYPEER => false,
-        CURLOPT_USERAGENT      => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+        CURLOPT_SSL_VERIFYHOST => 0,
+        CURLOPT_ENCODING       => '', // gzip/deflate অটো ডিকোড
+        CURLOPT_USERAGENT      => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
         CURLOPT_HTTPHEADER     => [
-            'Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+            'Accept: text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
             'Accept-Language: en-US,en;q=0.9,bn;q=0.8',
+            'Cache-Control: no-cache',
+            'Pragma: no-cache',
         ],
     ]);
-    $html = curl_exec($ch);
+
+    $html     = curl_exec($ch);
     $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
     curl_close($ch);
 
-    if ($httpCode !== 200 || $html === false) {
+    if ($html === false || $httpCode < 200 || $httpCode >= 400) {
         return null;
     }
     return $html;
 }
 
 // ============================================================
-// সহায়ক ফাংশন: mlbdInlinePlayerData স্ক্রিপ্ট ট্যাগ থেকে JSON বের করা
+// mlbdInlinePlayerData বা যেকোনো JSON script থেকে ডেটা বের করা
 // ============================================================
 function extractInlinePlayerData(string $html): ?array
 {
+    // নির্দিষ্ট আইডি দিয়ে খোঁজা
     $pattern = '/<script[^>]*id=["\']mlbdInlinePlayerData["\'][^>]*>(.*?)<\/script>/is';
     if (preg_match($pattern, $html, $matches)) {
-        $jsonString = trim($matches[1]);
-        $data = json_decode($jsonString, true);
-        if (json_last_error() === JSON_ERROR_NONE) {
+        $data = json_decode(trim($matches[1]), true);
+        if (json_last_error() === JSON_ERROR_NONE && is_array($data)) {
             return $data;
         }
     }
+
+    // ফলব্যাক: সব application/json স্ক্রিপ্ট চেক
+    if (preg_match_all('/<script[^>]*type=["\']application\/json["\'][^>]*>(.*?)<\/script>/is', $html, $all)) {
+        foreach ($all[1] as $raw) {
+            $data = json_decode(trim($raw), true);
+            if (is_array($data) && (
+                isset($data['episodes']) ||
+                isset($data['sources']) ||
+                isset($data['title']) ||
+                isset($data['poster'])
+            )) {
+                return $data;
+            }
+        }
+    }
+
     return null;
 }
 
 // ============================================================
-// সহায়ক ফাংশন: Playwright দিয়ে m3u8 ভিডিও লিঙ্ক সংগ্রহ করা
-// (Vercel-এ vendor/autoload.php না থাকলে নিজে থেকেই বাদ পড়বে)
-// ============================================================
-function captureVideoLinksWithPlaywright(string $url): array
-{
-    $videoLinks = [];
-
-    $autoload = __DIR__ . '/../vendor/autoload.php';
-    if (!file_exists($autoload)) {
-        return $videoLinks;
-    }
-    require_once $autoload;
-
-    try {
-        $context = \Playwright\Playwright::chromium(['headless' => true]);
-        $page = $context->newPage();
-
-        $page->route('**/*.m3u8', function (\Playwright\Network\RouteInterface $route) use (&$videoLinks): void {
-            $requestUrl = $route->request()->url();
-            if (strpos($requestUrl, '.m3u8') !== false) {
-                $videoLinks[] = $requestUrl;
-            }
-            $route->abort();
-        });
-
-        $page->goto($url, ['waitUntil' => 'networkidle', 'timeout' => 30000]);
-        usleep(3_000_000);
-        $context->close();
-    } catch (\Throwable $e) {
-        error_log('Playwright error: ' . $e->getMessage());
-    }
-
-    return array_values(array_unique($videoLinks));
-}
-
-// ============================================================
-// সহায়ক ফাংশন: হোমপেজ থেকে মুভি কার্ড (ব্যানার/পোস্টার) সংগ্রহ করা
+// HTML থেকে মুভি কার্ড / ব্যানার / পোস্টার সংগ্রহ
 // ============================================================
 function extractMovieCards(string $html): array
 {
     $cards = [];
     $dom = new DOMDocument();
-    @$dom->loadHTML($html);
+    @$dom->loadHTML('<?xml encoding="utf-8" ?>' . $html);
     $xpath = new DOMXPath($dom);
 
-    $nodes = $xpath->query("//div[contains(@class, 'movie-card')]");
-    foreach ($nodes as $node) {
-        $titleNode  = $xpath->query(".//*[contains(@class, 'title')]", $node)->item(0);
-        $posterNode = $xpath->query(".//img", $node)->item(0);
-        $linkNode   = $xpath->query(".//a", $node)->item(0);
+    // সম্ভাব্য কার্ড সিলেক্টর
+    $queries = [
+        "//div[contains(@class, 'movie-card')]",
+        "//div[contains(@class, 'poster')]",
+        "//div[contains(@class, 'movie')]",
+        "//article",
+    ];
 
-        $cards[] = [
-            'title'  => $titleNode ? trim($titleNode->textContent) : null,
-            'poster' => $posterNode ? $posterNode->getAttribute('src') : null,
-            'link'   => $linkNode ? $linkNode->getAttribute('href') : null,
-        ];
+    $nodes = null;
+    foreach ($queries as $q) {
+        $res = $xpath->query($q);
+        if ($res && $res->length > 0) {
+            $nodes = $res;
+            break;
+        }
     }
-    return $cards;
-}
 
-// ============================================================
-// মূল কার্যক্রম শুরু
-// ============================================================
+    if ($nodes) {
+        foreach ($nodes as $node) {
+            $titleNode  = $xpath->query(".//*[contains(@class, 'title') or contains(@class, 'name')]", $node)->item(0);
+            $posterNode = $xpath->query(".//img", $node)->item(0);
+            $linkNode   = $xpath->query(".//a", $node)->item(0);
 
-// ধাপ ১: HTML ফেচ করা
-$html = fetchHtml($targetUrl, $timeout);
-if ($html === null) {
-    http_response_code(500);
-    echo json_encode(['error' => 'Failed to fetch the target URL.'], JSON_UNESCAPED_UNICODE);
-    exit;
-}
+            $poster = $posterNode
+                ? ($posterNode->getAttribute('src')
+                    ?: $posterNode->getAttribute('data-src')
+                    ?: $posterNode->getAttribute('data-lazy-src'))
+                : null;
 
-// ধাপ ২: mlbdInlinePlayerData থেকে ডেটা বের করা
-$inlineData = extractInlinePlayerData($html);
+            $title = $titleNode
+                ? trim($titleNode->textContent)
+                : ($posterNode ? trim($posterNode->getAttribute('alt')) : null);
 
-// ধাপ ৩: হোমপেজের মুভি কার্ড (ব্যানার/পোস্টার) সংগ্রহ করা
-$movieCards = extractMovieCards($html);
+            $link = $linkNode ? $linkNode->getAttribute('href') : null;
 
-// ধাপ ৪: ভিডিও লিঙ্ক সংগ্রহ
-$videoLinks = [];
+            if ($poster || $title || $link) {
+                $cards[] = [
+                    'title'  => $title ?: 'শিরোনাম নেই',
+                    'poster' => $poster,
+                    'link'   => $link,
+                ];
+            }
+        }
+    }
 
-if ($inlineData !== null) {
-    if (isset($inlineData['episodes']) && is_array($inlineData['episodes'])) {
-        foreach ($inlineData['episodes'] as $episode) {
-            if (isset($episode['sources']) && is_array($episode['sources'])) {
-                foreach ($episode['sources'] as $source) {
-                    if (!empty($source['url'])) {
-                        $videoLinks[] = $source['url'];
-                    }
-                    if (!empty($source['download_url'])) {
-                        $videoLinks[] = $source['download_url'];
-                    }
+    // কিছু না পেলে সব ছবি (ব্যানার/পোস্টার) সংগ্রহ
+    if (empty($cards)) {
+        $imgs = $xpath->query("//img");
+        if ($imgs) {
+            foreach ($imgs as $img) {
+                $src = $img->getAttribute('src') ?: $img->getAttribute('data-src');
+                if ($src) {
+                    $cards[] = [
+                        'title'  => $img->getAttribute('alt') ?: 'ব্যানার/পোস্টার',
+                        'poster' => $src,
+                        'link'   => null,
+                    ];
                 }
             }
         }
     }
-    if (isset($inlineData['sources']) && is_array($inlineData['sources'])) {
-        foreach ($inlineData['sources'] as $source) {
-            if (!empty($source['url'])) {
-                $videoLinks[] = $source['url'];
+
+    return $cards;
+}
+
+// ============================================================
+// রিকার্সিভভাবে ভিডিও URL সংগ্রহ (m3u8, mp4, sources, download_url)
+// ============================================================
+function collectVideoUrls($data, array &$urls): void
+{
+    if (is_string($data)) {
+        if (
+            filter_var($data, FILTER_VALIDATE_URL) &&
+            (
+                stripos($data, '.m3u8') !== false ||
+                preg_match('/\.(mp4|mkv|webm)(\?|$)/i', $data) ||
+                stripos($data, 'stream') !== false
+            )
+        ) {
+            $urls[] = $data;
+        }
+        return;
+    }
+
+    if (!is_array($data)) {
+        return;
+    }
+
+    foreach ($data as $key => $value) {
+        if (is_string($value)) {
+            $k = strtolower((string)$key);
+            if (
+                $k === 'url' ||
+                $k === 'download_url' ||
+                $k === 'file' ||
+                $k === 'link' ||
+                stripos($value, '.m3u8') !== false
+            ) {
+                if (filter_var($value, FILTER_VALIDATE_URL)) {
+                    $urls[] = $value;
+                }
             }
+        } else {
+            collectVideoUrls($value, $urls);
         }
     }
 }
 
-if (empty($videoLinks)) {
-    $videoLinks = captureVideoLinksWithPlaywright($targetUrl);
+// ============================================================
+// মূল কার্যক্রম
+// ============================================================
+try {
+    $html = fetchHtml($targetUrl, $timeout);
+
+    if ($html === null) {
+        http_response_code(502);
+        echo json_encode([
+            'success'    => false,
+            'error'      => 'টার্গেট ওয়েবসাইট থেকে ডেটা আনা যায়নি (সাইট ব্লক করেছে বা cURL ব্যর্থ হয়েছে)।',
+            'source_url' => $targetUrl,
+        ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        exit;
+    }
+
+    $inlineData = extractInlinePlayerData($html);
+    $movieCards = extractMovieCards($html);
+
+    // ভিডিও লিংক সংগ্রহ
+    $videoLinks = [];
+    if ($inlineData !== null) {
+        collectVideoUrls($inlineData, $videoLinks);
+    }
+    $videoLinks = array_values(array_unique($videoLinks));
+
+    // কার্ড না পেলে inline ডেটা থেকে অন্তত একটি কার্ড বানানো
+    if (empty($movieCards) && is_array($inlineData)) {
+        if (!empty($inlineData['poster']) || !empty($inlineData['title'])) {
+            $movieCards[] = [
+                'title'  => $inlineData['title'] ?? 'শিরোনাম নেই',
+                'poster' => $inlineData['poster'] ?? null,
+                'link'   => $inlineData['url'] ?? $targetUrl,
+            ];
+        }
+    }
+
+    echo json_encode([
+        'success'      => true,
+        'source_url'   => $targetUrl,
+        'scraped_at'   => date('c'),
+        'total_cards'  => count($movieCards),
+        'total_videos' => count($videoLinks),
+        'movie_cards'  => $movieCards,
+        'video_links'  => $videoLinks,
+        'inline_data'  => $inlineData,
+    ], JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+
+} catch (Throwable $e) {
+    http_response_code(500);
+    echo json_encode([
+        'success' => false,
+        'error'   => 'Server error: ' . $e->getMessage(),
+    ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
 }
-
-$videoLinks = array_values(array_unique($videoLinks));
-
-// ============================================================
-// চূড়ান্ত JSON আউটপুট
-// ============================================================
-$output = [
-    'source_url'  => $targetUrl,
-    'scraped_at'  => date('c'),
-    'movie_cards' => $movieCards,
-    'video_links' => $videoLinks,
-    'inline_data' => $inlineData,
-];
-
-echo json_encode($output, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
